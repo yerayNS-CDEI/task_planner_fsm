@@ -3,7 +3,7 @@
 Entered only when SensorDataProcessing produced at least one target for the
 wall just scanned (``ctx["pokeye_targets"]``, see ``sensors/pokeye.py``). The
 state writes the full request as JSON next to the decisions, then calls the
-``/send_data_to_pokeye`` service (``arm_control/SendPokeyeTargets``) with the
+``/send_data_to_pokeye`` service (``oliwall_pokeye_interfaces/SendPokeyeTargets``) with the
 compact form -- positions, ids, reasons -- and the path of that JSON for
 anything richer. A service, not a topic, because the whole point of this state
 is knowing the data arrived: the response says how many targets POKEYE accepted.
@@ -30,7 +30,7 @@ import time
 
 from geometry_msgs.msg import Point
 
-from arm_control.srv import SendPokeyeTargets
+from oliwall_pokeye_interfaces.srv import SendPokeyeTargets
 
 from ..sensors import no_drill, paths
 from ..state import State

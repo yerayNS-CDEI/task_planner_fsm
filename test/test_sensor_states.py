@@ -347,7 +347,7 @@ def _pokeye_ctx(tmp_path, node):
 
 
 def test_send_data_to_pokeye_builds_the_request_and_waits_for_the_ack(tmp_path):
-    from arm_control.srv import SendPokeyeTargets
+    from oliwall_pokeye_interfaces.srv import SendPokeyeTargets
 
     node = _Node()
     state = SendDataToPokeye("SendDataToPokeye")
@@ -386,7 +386,7 @@ def test_send_data_to_pokeye_builds_the_request_and_waits_for_the_ack(tmp_path):
 
 
 def test_send_data_to_pokeye_fails_when_pokeye_refuses(tmp_path):
-    from arm_control.srv import SendPokeyeTargets
+    from oliwall_pokeye_interfaces.srv import SendPokeyeTargets
 
     node = _Node()
     state = SendDataToPokeye("SendDataToPokeye")
