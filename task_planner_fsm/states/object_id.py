@@ -82,6 +82,7 @@ from ..state import State
 from ..utils.floor_coverage import build_perimeter_plan
 from ..utils.localization import FIX_KEY, LocalizationWait, forget_fix
 from task_planner_fsm.states.proc_utils import (
+    force_kill_local,
     start_proc,
     stop_proc,
     wait_stack_ready,
@@ -845,11 +846,7 @@ class ObjectID(State):
         # Make sure no detector/aggregator survives into the next state (a lingering
         # aggregator would collide with a future run's instance).
         if not wait_processes_gone(WALL_DETECTION_PATTERNS, timeout=5.0, node=node):
-            for pattern in WALL_DETECTION_PATTERNS:
-                try:
-                    subprocess.run(["pkill", "-9", "-f", pattern], timeout=2, stderr=subprocess.DEVNULL)
-                except Exception:
-                    pass
+            force_kill_local(WALL_DETECTION_PATTERNS)
 
     # ------------------------------------------------------------------
     # Legacy mock mode

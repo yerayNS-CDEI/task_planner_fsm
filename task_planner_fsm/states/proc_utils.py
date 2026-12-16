@@ -9,7 +9,9 @@ from task_planner_fsm.states.remote_procs import RemoteLauncher, RemoteProc, Spl
 # module adds the FSM's side: which half of a stack runs where, the remote half
 # through the launcher, and the readiness checks.
 from navi_wall_launcher import procs as _local
-from navi_wall_launcher.procs import SENSOR_DRIVER_PATTERNS, SIM_STACK_PATTERNS  # noqa: F401 (states use them)
+from navi_wall_launcher.procs import GAZEBO_PATTERNS, SENSOR_DRIVER_PATTERNS, SIM_STACK_PATTERNS  # noqa: F401 (states use them)
+# Two simulated robots on one computer: the sweeps then spare the other one.
+from navi_wall_launcher.procs import limit_to_this_robot  # noqa: F401
 from navi_wall_launcher.procs import popen as _popen
 
 # Launch keys whose process tree contains ros2_control -- and therefore the
@@ -215,6 +217,11 @@ def kill_stale_stack(
         _REMOTE.cleanup(patterns, kill=True)
     return _local.kill_stale_stack(node=node, patterns=patterns,
                                    exclude_pids=exclude_pids, settle=settle)
+
+
+def force_kill_local(patterns: Iterable[str]) -> None:
+    """``pkill -9 -f`` every pattern on this computer only (within the robot scope)."""
+    _local.force_kill_patterns(patterns)
 
 
 def force_kill_patterns(patterns: Iterable[str]) -> None:
