@@ -73,6 +73,7 @@ class SendDataToPokeye(State):
         request_path = self._write_request_json(ctx, targets, zones, lines)
         ctx["pokeye_request_json"] = request_path
         self._request = self._build_request(ctx, targets, zones, lines, request_path)
+        self._request.walls_yaml = self._read_walls(ctx)
         node.get_logger().info(
             f"[{self.name}] {len(targets)} POKEYE target(s) for wall "
             f"{ctx.get('current_wall_index')} -> {request_path}"
@@ -132,6 +133,19 @@ class SendDataToPokeye(State):
         return None
 
     # ------------------------------------------------------------------
+    def _read_walls(self, ctx):
+        """The walls YAML the targets refer to, whole, for Pokeye's base
+        placement (Pokeye does not detect walls). Empty if there is none:
+        Pokeye then refuses the targets, and this state fails with its reason."""
+        path = ctx.get("geometry_reconstruction_wall_file_path")
+        try:
+            with open(str(path)) as handle:
+                return handle.read()
+        except (OSError, TypeError) as exc:
+            ctx["node"].get_logger().warn(
+                f"[{self.name}] no walls file to send to Pokeye ({path}): {exc}")
+            return ""
+
     def _write_request_json(self, ctx, targets, zones, lines):
         out_dir = paths.pokeye_results_dir(ctx)
         os.makedirs(out_dir, exist_ok=True)

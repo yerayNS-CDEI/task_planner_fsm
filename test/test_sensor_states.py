@@ -340,10 +340,16 @@ def _targets():
     ]
 
 
+WALLS_YAML = "walls:\n- id: 0\n"
+
+
 def _pokeye_ctx(tmp_path, node):
+    walls = tmp_path / "detected_walls_sim.yaml"
+    walls.write_text(WALLS_YAML)
     return {"node": node, "sensor_data_dir": str(tmp_path), "sensor_session_id": "s1",
             "current_wall_index": 2, "pokeye_targets": _targets(),
-            "hsi_result_json": "/x/hsi_result.json"}
+            "hsi_result_json": "/x/hsi_result.json",
+            "geometry_reconstruction_wall_file_path": str(walls)}
 
 
 def test_send_data_to_pokeye_builds_the_request_and_waits_for_the_ack(tmp_path):
@@ -371,6 +377,7 @@ def test_send_data_to_pokeye_builds_the_request_and_waits_for_the_ack(tmp_path):
     assert list(request.sample_counts) == [11, 4]
     assert (request.positions[1].x, request.positions[1].y, request.positions[1].z) == (5.6, 3.0, 1.4)
     assert request.request_json_path == str(request_json)
+    assert request.walls_yaml == WALLS_YAML          # Pokeye places its base on these
     assert state.check_transition(ctx) is None       # not until Pokeye answers
 
     state.run(ctx)                                    # still pending
@@ -417,6 +424,17 @@ def test_send_data_to_pokeye_times_out_on_a_missing_service(tmp_path):
     state.run(ctx)
     assert ctx["error_triggered"] is True
     assert "not available" in ctx["error_reason"]
+
+
+def test_send_data_to_pokeye_without_a_walls_file_sends_no_walls(tmp_path):
+    node = _Node()
+    state = SendDataToPokeye("SendDataToPokeye")
+    ctx = _pokeye_ctx(tmp_path, node)
+    ctx["geometry_reconstruction_wall_file_path"] = str(tmp_path / "missing.yaml")
+    state.on_enter(ctx)
+    state.run(ctx)
+    [(request, _)] = node.client.calls
+    assert request.walls_yaml == ""                  # Pokeye refuses; its reason fails the state
 
 
 def test_send_data_to_pokeye_with_no_targets_moves_on(tmp_path):

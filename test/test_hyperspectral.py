@@ -759,3 +759,17 @@ def test_the_processing_state_keeps_the_mock_service_in_simulation(tmp_path):
     for _ in range(4):                  # hyperspectral, gpr, global_json, decision
         state.run(ctx)
     assert state._phase == "external"
+
+
+def test_the_simulation_mock_gives_pokeye_one_target_on_the_scanned_wall():
+    """Without one, SendDataToPokeye would have nothing to hand over in Gazebo."""
+    from task_planner_fsm.states.sensor_data_processing import sim_mock_targets
+    from task_planner_fsm.utils.wall_geometry import build_wall_data
+
+    walls = [build_wall_data((0.0, 0.0, 0.0), (4.0, 0.0, 0.0), scan_lines_z=[0.5, 1.2, 1.8]),
+             build_wall_data((4.0, 0.0, 0.0), (4.0, 6.0, 0.0), scan_lines_z=[1.0])]
+    [target] = sim_mock_targets({"walls_data": walls, "current_wall_index": 1})
+    assert target["position"] == [4.0, 3.0, 1.0]
+    assert target["reason"] == "SIM_MOCK" and target["target_id"] == "w01_sim01"
+    assert sim_mock_targets({"walls_data": walls, "current_wall_index": 5}) == []
+    assert sim_mock_targets({}) == []
