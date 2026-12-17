@@ -216,7 +216,7 @@ RESTART_REDETECT_STATES = set(
 
 # States that leave the arm or column away from its folded pose when they fail.
 # A restart after an Error in one of them warns (see _perform_restart).
-RESTART_ARM_STATES = {"ArmUnfolding", "ScanWall", "ArmFolding", "ScanFloor", "ScanCeiling"}
+RESTART_ARM_STATES = {"ObjectID", "ArmUnfolding", "ScanWall", "ArmFolding", "ScanFloor", "ScanCeiling"}
 
 # ctx written by the subscriptions, not by a run. Kept over a restart: the
 # values are live, and the costmap is latched and would not be sent again.

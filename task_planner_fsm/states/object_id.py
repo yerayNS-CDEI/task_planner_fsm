@@ -43,8 +43,25 @@ Config is read from ``ctx`` (all keys optional):
   object_id_localization_max_age  plan the route from the localization fix only
                                   while it is younger than this, in seconds
                                   (default 60); older, from the current pose
-  object_id_dry_run               plan + markers only, skip base motion
+  object_id_dry_run               plan + markers only, skip base and arm motion
   object_id_use_mock              legacy /object_id_sim service path
+  object_id_arm_pose              named arm pose (/send_position) taken on entry,
+                                  before the base moves (default "object_id_fsm");
+                                  "" leaves the arm where it is and skips the
+                                  return move too
+  object_id_arm_return_pose       named arm pose taken when the route ends, before
+                                  the state hands over (default "folded_fsm").
+                                  On an error the arm is left where it is.
+  object_id_waypoint_max_cost_fallbacks  placement costs tried in turn when the
+                                  costmap gives no route at object_id_waypoint_max_cost
+                                  (default [30, 50]; [] to disable)
+  object_id_grid_cover_timeout_s  once localized, wait this long (default 60 s)
+                                  for a costmap (or, after
+                                  object_id_costmap_wait_timeout, /map) that
+                                  contains the robot before erroring
+  object_id_arm_move_timeout_s    each arm move (dashboard play, controller wait,
+                                  /send_position, arrival) errors after this many
+                                  seconds (default 180)
   object_id_yolo_cmd              optional command to launch YOLO
 
 Wall detection (navi_wall): launched before the coverage route so the robot's
@@ -77,8 +94,11 @@ from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from visualization_msgs.msg import Marker, MarkerArray
+from arm_control.srv import SendPosition
+from control.remote_DASHBOARD import send_dashboard_play_command
 
 from ..state import State
+from ..utils.controller_ready import TrajectoryControllerGate
 from ..utils.floor_coverage import build_perimeter_plan
 from ..utils.localization import FIX_KEY, LocalizationWait, forget_fix
 from task_planner_fsm.states.proc_utils import (
@@ -143,7 +163,9 @@ class ObjectID(State):
         # Localization gate: the route is planned only once rtabmap has placed
         # the robot in the map (fsm_node keeps the fix in ctx).
         self._loc_wait = LocalizationWait(name, "planning the coverage route")
-        self._pending_grid = None
+        self._grid_select_start = None
+        self._grid_select_logged = False
+        self._grid_select_xy = None
 
         self.sim_value = None
         self.phase = "idle"
@@ -161,6 +183,20 @@ class ObjectID(State):
         # route; the refined (lidar-verified) walls are harvested into ctx on exit.
         self._wall_sub = None
         self._latest_walls = None
+
+        # Arm: taken to object_id_arm_pose before the route and back to
+        # object_id_arm_return_pose after it (phases arm_to_pose / arm_to_folded).
+        self.position_client = None
+        self.arm_pose = ""
+        self.arm_return_pose = ""
+        self._arm_sent = False
+        self._arm_future = None
+        self._arm_wait_logged = False
+        self._arm_play_sent = False
+        self._arm_deadline = None
+        # The stack has only just come up (UR driver freshly launched), so give
+        # the controller longer than the 15 s default to be re-activated.
+        self._arm_gate = TrajectoryControllerGate(timeout_s=30.0)
 
     # ------------------------------------------------------------------
     # FSM lifecycle
@@ -182,10 +218,18 @@ class ObjectID(State):
         self.nav_done = False
         self.nav_failed = False
         self.nav_success_count = 0
-        self._pending_grid = None
+        self._grid_select_start = None
+        self._grid_select_logged = False
+        self._grid_select_xy = None
         self._wall_sub = None
         self._latest_walls = None
         self._goal_tolerances_relaxed = False
+        self._reset_arm_move()
+        # The arm moves only when the base does: not in dry-run (no motion) and
+        # not on the mock path (which returns below before reaching the arm).
+        self.arm_pose = "" if bool(ctx.get("object_id_dry_run", False)) \
+            else str(ctx.get("object_id_arm_pose", "object_id_fsm")).strip()
+        self.arm_return_pose = str(ctx.get("object_id_arm_return_pose", "folded_fsm")).strip()
 
         if not self._start_robot_stack(ctx):
             self.phase = "error"
@@ -248,7 +292,13 @@ class ObjectID(State):
             f"(fallback {ctx.get('object_id_map_topic', '/map')})."
         )
         self.grid_wait_start = time.time()
-        self.phase = "waiting_grid"
+        if self.arm_pose:
+            # Put the arm in its ObjectID pose before anything can move the base.
+            if self.position_client is None:
+                self.position_client = node.create_client(SendPosition, "/send_position")
+            self.phase = "arm_to_pose"
+        else:
+            self.phase = "waiting_grid"
 
     def run(self, ctx):
         self.set_activity(ctx, "Identifying walls and objects in the map")
@@ -259,12 +309,27 @@ class ObjectID(State):
         if self.phase in {"idle", "error", "done"}:
             return
 
+        if self.phase == "arm_to_pose":
+            if self._drive_arm(ctx, self.arm_pose):
+                self._reset_arm_move()
+                # The grid-wait timeout starts now, not before the arm move.
+                self.grid_wait_start = time.time()
+                self.phase = "waiting_grid"
+            return
+
+        if self.phase == "arm_to_folded":
+            if self._drive_arm(ctx, self.arm_return_pose):
+                self._reset_arm_move()
+                ctx["object_id_ready"] = True
+                self.phase = "done"
+            return
+
         if self.phase == "waiting_grid":
-            grid_msg, grid_source = self._select_grid_for_planning(ctx)
+            grid_msg, _ = self._select_grid_for_planning(ctx)
             if grid_msg is None:
                 return
-            # Hold the grid and gate planning on a good localization fix first.
-            self._pending_grid = (grid_msg, grid_source)
+            # Gate planning on a good localization fix first. The grid is NOT
+            # held over the wait: it is picked afresh once localized (below).
             self._loc_wait.start()
             self.phase = "checking_localization"
             return
@@ -277,9 +342,18 @@ class ObjectID(State):
                 ctx["error_triggered"] = True
                 self.phase = "error"
                 return
-            grid_msg, grid_source = self._pending_grid
-            self._pending_grid = None
-            self._plan_and_execute(ctx, grid_msg, grid_source)
+            self._grid_select_start = time.time()
+            self._grid_select_logged = False
+            # Taken once, at the fix the gate just accepted: the fix can age past
+            # object_id_localization_max_age during the wait below.
+            self._grid_select_xy = self._robot_map_xy(ctx)
+            self.phase = "selecting_grid"
+            # fall through: usually the current costmap already fits
+
+        if self.phase == "selecting_grid":
+            grid_msg, grid_source = self._grid_covering_robot(ctx)
+            if grid_msg is not None:
+                self._plan_and_execute(ctx, grid_msg, grid_source)
             return
 
         if self.phase == "navigating" and not self.use_through_poses:
@@ -323,6 +397,142 @@ class ObjectID(State):
         if ctx.get("error_triggered"):
             return "Error"
         return None
+
+    # ------------------------------------------------------------------
+    # Arm moves (object_id_arm_pose on entry, object_id_arm_return_pose at the end)
+    # ------------------------------------------------------------------
+    def _reset_arm_move(self):
+        self._arm_sent = False
+        self._arm_future = None
+        self._arm_wait_logged = False
+        self._arm_play_sent = False
+        self._arm_deadline = None
+        self._arm_gate.reset()
+
+    def _finish_route(self, ctx):
+        """The coverage route is over: fold the arm (if it was moved), then hand over."""
+        ctx["object_id_data"] = ctx.get("walls_data")
+        if self.arm_pose and self.arm_return_pose:
+            ctx["node"].get_logger().info(
+                f"[{self.name}] Route done; sending the arm back to '{self.arm_return_pose}'."
+            )
+            self._reset_arm_move()
+            self.phase = "arm_to_folded"
+            return
+        ctx["object_id_ready"] = True
+        self.phase = "done"
+
+    def _arm_error(self, ctx, msg):
+        ctx["node"].get_logger().error(f"[{self.name}] {msg}")
+        ctx["error_triggered"] = True
+        self.phase = "error"
+        return False
+
+    def _drive_arm(self, ctx, pose_name) -> bool:
+        """Non-blocking /send_position move, one step per tick (as ArmUnfolding).
+
+        Each move: dashboard play (real robot) -> wait for a trajectory controller
+        to be active -> /send_position -> wait for /execution_status. The ObjectID
+        stack has just launched a fresh UR driver, so without the play the
+        External Control program is not running and the trajectory is rejected
+        ("Can't accept new trajectories. Controller is not running.") -- and that
+        rejection never reaches /planner/goal_failed, so the deadline below is
+        what turns it into an error instead of an endless wait (11-13 11:14).
+
+        Returns True once the arm has reached ``pose_name``. On a failed play, a
+        rejected request, a service exception, a planner failure or the deadline
+        it raises the error and returns False.
+        """
+        timeout = float(ctx.get("object_id_arm_move_timeout_s", 180.0))
+        if self._arm_deadline is None:
+            self._arm_deadline = time.time() + timeout
+
+        if self._drive_arm_step(ctx, pose_name):
+            return True
+        if self.phase == "error" or time.time() <= self._arm_deadline:
+            return False
+
+        stage = ("waiting for /send_position or the trajectory controller"
+                 if not self._arm_sent else "waiting for the arm to arrive")
+        return self._arm_error(
+            ctx,
+            f"Arm move to '{pose_name}' timed out after {timeout:.0f}s ({stage}). "
+            f"If the trajectory was rejected, check the ur_ros2_control log for "
+            f"'Controller is not running' and that the UR program is playing."
+        )
+
+    def _drive_arm_step(self, ctx, pose_name) -> bool:
+        """One tick of _drive_arm, without the deadline."""
+        node = ctx["node"]
+
+        if not self._arm_play_sent:
+            if ctx.get("sim", False):
+                self._arm_play_sent = True
+            else:
+                robot_ip = str(ctx.get("robot_ip", "192.168.1.102"))
+                robot_port = int(ctx.get("robot_port", 29999))
+                node.get_logger().info(
+                    f"[{self.name}] Starting the UR program (dashboard play at "
+                    f"{robot_ip}:{robot_port}) before moving the arm to '{pose_name}'..."
+                )
+                success, message = send_dashboard_play_command(host=robot_ip, port=robot_port)
+                if not success:
+                    return self._arm_error(ctx, f"Dashboard play failed: {message}")
+                node.get_logger().info(f"[{self.name}] Dashboard play: {message}")
+                self._arm_play_sent = True
+            return False
+
+        # Play only starts the program; controller_stopper re-activates the
+        # trajectory controller about a second later.
+        if not self._arm_sent and not self._arm_gate.ready(node):
+            return False
+
+        if not self._arm_sent:
+            if not self.position_client.service_is_ready():
+                if not self._arm_wait_logged:
+                    node.get_logger().warn(f"[{self.name}] Waiting for /send_position service...")
+                    self._arm_wait_logged = True
+                return False
+            node.get_logger().info(f"[{self.name}] Sending the arm to '{pose_name}'.")
+            request = SendPosition.Request()
+            request.position_name = pose_name
+            ctx["execution_status"] = False
+            ctx["planner_goal_failed"] = False
+            # Out of the folded pose from here on, whatever happens next; only
+            # an arrival at a folded pose sets it back (see test_folded_handover).
+            ctx["arm_folded"] = False
+            self._arm_future = self.position_client.call_async(request)
+            self._arm_sent = True
+            self._arm_wait_logged = False
+            return False
+
+        if self._arm_future is not None:
+            if not self._arm_future.done():
+                return False
+            try:
+                response = self._arm_future.result()
+            except Exception as e:
+                return self._arm_error(ctx, f"/send_position exception for '{pose_name}': {e}")
+            self._arm_future = None
+            if not response.success:
+                return self._arm_error(ctx, f"Arm pose '{pose_name}' rejected: {response.message}")
+            node.get_logger().info(f"[{self.name}] Arm pose '{pose_name}' accepted: {response.message}")
+
+        if ctx.get("planner_goal_failed"):
+            ctx["planner_goal_failed"] = False
+            return self._arm_error(ctx, f"Planner reported failure reaching '{pose_name}'.")
+
+        if ctx.get("execution_status") is True:
+            ctx["execution_status"] = False
+            if pose_name.startswith("folded"):
+                ctx["arm_folded"] = True
+            node.get_logger().info(f"[{self.name}] Arm at '{pose_name}'.")
+            return True
+
+        if not self._arm_wait_logged:
+            node.get_logger().info(f"[{self.name}] Waiting for the arm to reach '{pose_name}'...")
+            self._arm_wait_logged = True
+        return False
 
     # ------------------------------------------------------------------
     # Planning + execution
@@ -419,22 +629,47 @@ class ObjectID(State):
 
         start_cell = self._get_start_cell(ctx, info, origin, resolution)
 
-        plan = build_perimeter_plan(
-            grid, origin, resolution, start_cell,
-            spacing_m=spacing_m,
-            inflation_m=inflation_m,
-            max_cost=max_cost,
-            waypoint_max_cost=waypoint_max_cost,
-            ensure_pocket_coverage=ensure_pockets,
-            min_loop_len_m=min_loop_m,
-            min_point_dist_m=min_point_dist_m,
-            drop_start_waypoint=drop_start_waypoint,
-            greedy_nearest=greedy_nearest,
-        )
-        pts = plan.get("waypoints", [])
+        # Cost-0 cells lie beyond the costmap's whole inflation radius (2.0 m on
+        # the robot). A room with no point that far from every obstacle has none,
+        # and the cost-0 route is empty (2026-11-13 12:42: max clearance 1.46 m ->
+        # "No perimeter route generated" -> Error). Step the placement threshold
+        # up instead: with cost_scaling_factor 4, cost 30 is ~0.75 m from the
+        # walls and cost 50 ~0.65 m, still well clear of the inscribed footprint.
+        # Not for a raw /map: it has no gradient, a higher threshold changes nothing.
+        thresholds = [waypoint_max_cost]
+        if is_costmap:
+            fallbacks = ctx.get("object_id_waypoint_max_cost_fallbacks", [30, 50])
+            thresholds += sorted(int(k) for k in (fallbacks or [])
+                                 if waypoint_max_cost < int(k) <= max_cost)
+
+        plan, pts = {}, []
+        for placement_cost in thresholds:
+            plan = build_perimeter_plan(
+                grid, origin, resolution, start_cell,
+                spacing_m=spacing_m,
+                inflation_m=inflation_m,
+                max_cost=max_cost,
+                waypoint_max_cost=placement_cost,
+                ensure_pocket_coverage=ensure_pockets,
+                min_loop_len_m=min_loop_m,
+                min_point_dist_m=min_point_dist_m,
+                drop_start_waypoint=drop_start_waypoint,
+                greedy_nearest=greedy_nearest,
+            )
+            pts = plan.get("waypoints", [])
+            if pts:
+                if placement_cost != waypoint_max_cost:
+                    node.get_logger().warn(
+                        f"[{self.name}] No route on cells of cost <= {waypoint_max_cost} "
+                        f"(no reachable cell is outside the costmap inflation radius); "
+                        f"planned on cost <= {placement_cost} instead, nearer the walls."
+                    )
+                waypoint_max_cost = placement_cost
+                break
         if not pts:
             node.get_logger().error(
-                f"[{self.name}] No perimeter route generated (grid empty or fully blocked)."
+                f"[{self.name}] No perimeter route generated (grid empty or fully "
+                f"blocked; tried placement cost <= {thresholds})."
             )
             return []
 
@@ -943,6 +1178,90 @@ class ObjectID(State):
             node.get_logger().warn(f"[{self.name}] Still waiting for costmap/map grid...")
         return None, None
 
+    @staticmethod
+    def _grid_contains(grid: OccupancyGrid, x: float, y: float) -> bool:
+        info = grid.info
+        ox, oy = info.origin.position.x, info.origin.position.y
+        return (ox <= x < ox + info.width * info.resolution
+                and oy <= y < oy + info.height * info.resolution)
+
+    @staticmethod
+    def _grid_extent(grid: OccupancyGrid) -> str:
+        info = grid.info
+        ox, oy = info.origin.position.x, info.origin.position.y
+        return (f"{info.width}x{info.height} covering x [{ox:.2f}, "
+                f"{ox + info.width * info.resolution:.2f}], y [{oy:.2f}, "
+                f"{oy + info.height * info.resolution:.2f}]")
+
+    def _robot_map_xy(self, ctx) -> Optional[Tuple[float, float]]:
+        """The robot in the map frame: the fresh localization fix, else TF."""
+        loc = ctx.get(FIX_KEY)
+        max_age = float(ctx.get("object_id_localization_max_age", 60.0))
+        if loc is not None and time.time() - loc["stamp"] <= max_age:
+            return float(loc["x"]), float(loc["y"])
+        return self._get_current_robot_xy(ctx)
+
+    def _grid_covering_robot(self, ctx) -> Tuple[Optional[OccupancyGrid], Optional[str]]:
+        """The newest grid that contains the robot, once localized.
+
+        Nav2 publishes the global costmap at its default 5x5 m, origin (0, 0)
+        until the static layer has /map; a route planned on that is empty when
+        the robot is outside it (2026-11-13 12:23: robot at (-1.57, -2.99), "No
+        perimeter route generated" twice -> Error). So: the latest costmap if it
+        contains the robot; after object_id_costmap_wait_timeout, /map if that
+        does; after object_id_grid_cover_timeout_s, an error naming both.
+        """
+        node = ctx["node"]
+        costmap_topic = str(ctx.get("object_id_costmap_topic", "/global_costmap/costmap"))
+        map_topic = str(ctx.get("object_id_map_topic", "/map"))
+        xy = self._grid_select_xy
+
+        if xy is None:
+            # Nothing to check against; plan as before.
+            if self.latest_costmap is not None:
+                return self.latest_costmap, costmap_topic
+            return self._select_grid_for_planning(ctx)
+
+        x, y = xy
+        if self.latest_costmap is not None and self._grid_contains(self.latest_costmap, x, y):
+            return self.latest_costmap, costmap_topic
+
+        elapsed = time.time() - float(self._grid_select_start or time.time())
+        costmap_timeout = float(ctx.get("object_id_costmap_wait_timeout", 20.0))
+        allow_map_fallback = bool(ctx.get("object_id_allow_map_fallback", True))
+        if (elapsed >= costmap_timeout and allow_map_fallback
+                and self.latest_map is not None and self._grid_contains(self.latest_map, x, y)):
+            node.get_logger().warn(
+                f"[{self.name}] The global costmap still does not contain the robot "
+                f"after {costmap_timeout:.0f}s; planning on {map_topic} instead "
+                f"(no inflation; lanes stay further from walls)."
+            )
+            return self.latest_map, map_topic
+
+        costmap_desc = (self._grid_extent(self.latest_costmap)
+                        if self.latest_costmap is not None else "none received")
+        if not self._grid_select_logged:
+            node.get_logger().warn(
+                f"[{self.name}] Robot at ({x:.2f}, {y:.2f}) is outside the global "
+                f"costmap ({costmap_desc}); waiting for it to take in /map..."
+            )
+            self._grid_select_logged = True
+
+        give_up = float(ctx.get("object_id_grid_cover_timeout_s", 60.0))
+        if elapsed < give_up:
+            return None, None
+
+        map_desc = (self._grid_extent(self.latest_map)
+                    if self.latest_map is not None else "none received")
+        node.get_logger().error(
+            f"[{self.name}] No grid contains the robot at ({x:.2f}, {y:.2f}) after "
+            f"{give_up:.0f}s: costmap {costmap_desc}; {map_topic} {map_desc}. Is "
+            f"rtabmap publishing the saved map, and is it the map the robot is in?"
+        )
+        ctx["error_triggered"] = True
+        self.phase = "error"
+        return None, None
+
     # ------------------------------------------------------------------
     # Sequential NavigateToPose execution (default, robust)
     # ------------------------------------------------------------------
@@ -956,9 +1275,7 @@ class ObjectID(State):
                 f"[{self.name}] Coverage route completed "
                 f"({self.nav_success_count}/{total} waypoints reached)."
             )
-            ctx["object_id_ready"] = True
-            ctx["object_id_data"] = ctx.get("walls_data")
-            self.phase = "done"
+            self._finish_route(ctx)
             return
 
         if not self.nav_goal_sent:
@@ -1130,9 +1447,7 @@ class ObjectID(State):
 
         if status == GoalStatus.STATUS_SUCCEEDED:
             node.get_logger().info(f"[{self.name}] Coverage route completed successfully.")
-            ctx["object_id_ready"] = True
-            ctx["object_id_data"] = ctx.get("walls_data")
-            self.phase = "done"
+            self._finish_route(ctx)
         else:
             node.get_logger().error(f"[{self.name}] Coverage navigation failed with status {status}.")
             ctx["error_triggered"] = True
