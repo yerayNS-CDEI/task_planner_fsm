@@ -210,7 +210,7 @@ def test_segment_runs_the_gp_api_flow_in_order_against_the_static_probe(tmp_path
         ("POST", "/measurement/export/raw"),
         ("POST", "/measurement/stop"),
     ]
-    assert all(u.startswith("http://192.168.1.239:9000/") for _, u, _ in http)
+    assert all(u.startswith("http://192.168.1.183:9000/") for _, u, _ in http)
     assert http[0][2] == {"serialNumber": "GP88-007-0081", "ip": "192.168.1.99"}
     assert http[2][2] == {"type": "LINE_SCAN", "name": "scan_wall line 2 seg 1"}
 

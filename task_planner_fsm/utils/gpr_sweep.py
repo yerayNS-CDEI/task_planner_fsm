@@ -70,7 +70,7 @@ class GprSweep:
     """GP8800 line scans clocked by sensor-plate travel, for one ScanWall."""
 
     # --- probe (GP API), all overridable from ctx / ROS params ---
-    BASE_URL = "http://192.168.1.239:9000"
+    BASE_URL = "http://192.168.1.183:9000"
     SERIAL = "GP88-007-0081"
     # Static IP of the probe. Sent with /probe/connect so the connection
     # completes without the operator accepting it on the GP App (iPad).
