@@ -741,7 +741,9 @@ def _node_class():
             p("pull_min_speed", PullCompensation.min_speed)
             p("pull_deadband", PullCompensation.deadband)
             p("preflight_only", False)
-            p("odom_frame", "odom")
+            # wheel_odom: exists in every omni mode (wheel_odometry); `odom` only when
+            # RTAB-Map runs (the base controller's odom TF is off in omni).
+            p("odom_frame", "wheel_odom")
             p("robot_frame", "turret_footprint")
             p("chassis_frame", "base_footprint")
             p("cmd_vel_topic", "/cmd_vel")

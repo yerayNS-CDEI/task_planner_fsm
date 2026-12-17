@@ -25,8 +25,10 @@
   <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>controller_manager_msgs</exec_depend>
   <exec_depend>navi_wall</exec_depend>
-  <!-- HyperspectralCommand (camera) and SendPokeyeTargets (POKEYE hand-off). -->
+  <!-- HyperspectralCommand (camera). -->
   <exec_depend>arm_control</exec_depend>
+  <!-- SendPokeyeTargets (POKEYE hand-off): shared with Pokeye, which does not build arm_control. -->
+  <exec_depend>oliwall_pokeye_interfaces</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>std_msgs</exec_depend>
   <!-- omni_demo -->

@@ -61,12 +61,15 @@ from task_planner_fsm.states import (
 )
 from task_planner_fsm.states.proc_utils import (
     configure_remote,
+    force_kill_local,
+    limit_to_this_robot,
     start_proc,
     stop_all,
     wait_stack_ready,
     wait_services_ready,
     wait_nav2_active,
     COLLISION_READY_TIMEOUT_S,
+    GAZEBO_PATTERNS,
     ROBOT_STACK_LAUNCH_SHUTDOWN_ARGS,
     STACK_READY_TIMEOUT_S,
 )
@@ -1772,6 +1775,12 @@ def main(args=None):
     argv = args if args is not None else sys.argv[1:]
     parsed_args, remaining_args = parser.parse_known_args(argv)
     sim = parsed_args.sim.lower() == "true"
+    if sim:
+        # One computer may run a second simulated robot (multi_robot_sim:
+        # Pokeye in its own ROS domain and Gazebo partition). The process
+        # sweeps (stale stacks, pattern kills, rtabmap's save) then leave its
+        # processes alone. On the robots every process stays in reach.
+        limit_to_this_robot()
 
     # Initialize rclpy with remaining args (ROS-specific arguments)
     rclpy.init(args=remaining_args)
@@ -1794,9 +1803,7 @@ def main(args=None):
         rclpy.spin(node)
     except KeyboardInterrupt:
         node.get_logger().info("[FSM] Ctrl+C received, killing processes...")
-        processes_to_kill = ["gz sim", "ign gazebo", "ruby.*gz", "gzserver", "gz-sim"]
-        for process in processes_to_kill:
-            subprocess.run(["pkill", "-9", "-f", process], timeout=2, stderr=subprocess.DEVNULL)
+        force_kill_local(GAZEBO_PATTERNS)   # this robot's Gazebo only, in sim
     finally:
         try:
             stop_all(node.ctx)

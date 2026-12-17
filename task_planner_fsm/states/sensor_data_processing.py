@@ -44,6 +44,32 @@ from ..state import State
 from ..utils import hyperspectral_processing as hp
 
 
+def sim_mock_targets(ctx):
+    """One POKEYE target in the middle of the wall just scanned, at its middle
+    scan line, for simulation runs on the mock path (no sensor data). Reason
+    ``SIM_MOCK``, so it is never mistaken for a real request. Empty if the wall
+    is unknown."""
+    walls = ctx.get("walls_data") or []
+    idx = ctx.get("current_wall_index")
+    try:
+        wall = walls[int(idx)]
+        p1, p2 = wall["original"]
+    except (TypeError, ValueError, IndexError, KeyError):
+        return []
+    zs = list(wall.get("scan_lines_z") or [1.0])
+    z = float(zs[len(zs) // 2])
+    return [{
+        "wall_index": int(idx),
+        "frame_id": "map",
+        "target_id": f"w{int(idx):02d}_sim01",
+        "position": [round((float(p1[0]) + float(p2[0])) / 2.0, 4),
+                     round((float(p1[1]) + float(p2[1])) / 2.0, 4), round(z, 4)],
+        "n_samples": 0,
+        "reason": "SIM_MOCK",
+        "requested_action": pokeye.REQUESTED_ACTION,
+    }]
+
+
 class SensorDataProcessing(State):
     # Samples processed per tick in the reflectance pass. Small enough that a
     # tick stays well inside the FSM period, large enough that a few thousand
@@ -695,6 +721,15 @@ class SensorDataProcessing(State):
             node.get_logger().info(f"[{self.name}] Sensor data processed correctly.")
             ctx["data_processed"] = True
             ctx["drilling_required"] = True
+            if not ctx.get("pokeye_targets"):
+                # The mock has no data to place a target with: put one in the
+                # middle of the wall just scanned, so SendDataToPokeye really
+                # hands something to Pokeye in simulation.
+                ctx["pokeye_targets"] = sim_mock_targets(ctx)
+                for t in ctx["pokeye_targets"]:
+                    node.get_logger().info(
+                        f"[{self.name}] Simulation target for Pokeye {t['target_id']} "
+                        f"at {t['position']} (mock, no sensor data)")
         else:
             node.get_logger().error(
                 f"[{self.name}] Error while processing sensor data.")

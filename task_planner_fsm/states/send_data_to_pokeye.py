@@ -3,7 +3,7 @@
 Entered only when SensorDataProcessing produced at least one target for the
 wall just scanned (``ctx["pokeye_targets"]``, see ``sensors/pokeye.py``). The
 state writes the full request as JSON next to the decisions, then calls the
-``/send_data_to_pokeye`` service (``arm_control/SendPokeyeTargets``) with the
+``/send_data_to_pokeye`` service (``oliwall_pokeye_interfaces/SendPokeyeTargets``) with the
 compact form -- positions, ids, reasons -- and the path of that JSON for
 anything richer. A service, not a topic, because the whole point of this state
 is knowing the data arrived: the response says how many targets POKEYE accepted.
@@ -30,7 +30,7 @@ import time
 
 from geometry_msgs.msg import Point
 
-from arm_control.srv import SendPokeyeTargets
+from oliwall_pokeye_interfaces.srv import SendPokeyeTargets
 
 from ..sensors import no_drill, paths
 from ..state import State
@@ -73,6 +73,7 @@ class SendDataToPokeye(State):
         request_path = self._write_request_json(ctx, targets, zones, lines)
         ctx["pokeye_request_json"] = request_path
         self._request = self._build_request(ctx, targets, zones, lines, request_path)
+        self._request.walls_yaml = self._read_walls(ctx)
         node.get_logger().info(
             f"[{self.name}] {len(targets)} POKEYE target(s) for wall "
             f"{ctx.get('current_wall_index')} -> {request_path}"
@@ -132,6 +133,19 @@ class SendDataToPokeye(State):
         return None
 
     # ------------------------------------------------------------------
+    def _read_walls(self, ctx):
+        """The walls YAML the targets refer to, whole, for Pokeye's base
+        placement (Pokeye does not detect walls). Empty if there is none:
+        Pokeye then refuses the targets, and this state fails with its reason."""
+        path = ctx.get("geometry_reconstruction_wall_file_path")
+        try:
+            with open(str(path)) as handle:
+                return handle.read()
+        except (OSError, TypeError) as exc:
+            ctx["node"].get_logger().warn(
+                f"[{self.name}] no walls file to send to Pokeye ({path}): {exc}")
+            return ""
+
     def _write_request_json(self, ctx, targets, zones, lines):
         out_dir = paths.pokeye_results_dir(ctx)
         os.makedirs(out_dir, exist_ok=True)

@@ -1,7 +1,7 @@
 import rclpy
 from rclpy.node import Node
 from example_interfaces.srv import SetBool
-from arm_control.srv import SendPokeyeTargets
+from oliwall_pokeye_interfaces.srv import SendPokeyeTargets
 import time
 
 class MockServer(Node):
@@ -33,7 +33,7 @@ class MockServer(Node):
 
         # Stands in for the real POKEYE side: accepts every target it is handed.
         self.srv = self.create_service(SendPokeyeTargets, '/send_data_to_pokeye', self.handle_request_send_data_to_pokeye)
-        self.get_logger().info("Server /send_data_to_pokeye ready (arm_control/srv/SendPokeyeTargets).")
+        self.get_logger().info("Server /send_data_to_pokeye ready (oliwall_pokeye_interfaces/srv/SendPokeyeTargets).")
 
     def handle_request_mapping(self, request, response):
         self.get_logger().info("Received request to start mapping.")
